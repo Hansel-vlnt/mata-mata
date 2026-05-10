@@ -1,0 +1,20 @@
+# Virtual Environment
+cv.venv/
+venv/
+env/
+
+# Data (Penting Mata)
+data/
+db/
+
+# Models
+models/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment variables
+.env
+.env.local
