@@ -23,11 +23,20 @@ def crop_and_resize_iris(image, target_size=(224, 224)):
     if circles is not None:
         circles = np.uint16(np.around(circles))
         for i in circles[0, :]:
-            dist = (i[0] - (width * scale)/2)**2 + (i[1] - (height * scale)/2)**2
-            if dist < (150)**2:  # Only circles relatively near center
-                if dist < min_dist:
-                    min_dist = dist
-                    best_c = i
+            cx, cy = i[0], i[1]
+            dist = (cx - (width * scale)/2)**2 + (cy - (height * scale)/2)**2
+            
+            if dist < (150)**2:  # Harus berada relatif di tengah
+                if 0 <= cx < int(width*scale) and 0 <= cy < int(height*scale):
+                    # Filter tambahan: titik tengah harus cukup gelap (pupil), bukan pantulan cahaya
+                    y1, y2 = max(0, cy-2), min(int(height*scale), cy+3)
+                    x1, x2 = max(0, cx-2), min(int(width*scale), cx+3)
+                    brightness = np.mean(small_gray[y1:y2, x1:x2])
+                    
+                    if brightness < 120:  # Abaikan lingkaran yang terlalu terang (glint)
+                        if dist < min_dist:
+                            min_dist = dist
+                            best_c = i
                     
     if best_c is not None:
         x, y, r = best_c

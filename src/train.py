@@ -3,20 +3,22 @@ import glob
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torch.optim.swa_utils import AveragedModel
 from torch.utils.data import Dataset, DataLoader, SubsetRandomSampler
 from torchvision import transforms, models
 from torchvision.models import EfficientNet_B0_Weights
 from PIL import Image
 import numpy as np
 from sklearn.model_selection import StratifiedKFold
-import matplotlib.pyplot as plt
+
 
 # Configuration
-PROCESSED_DIR = "data/processed"
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROCESSED_DIR = os.path.join(BASE_DIR, "data", "processed")
 BATCH_SIZE = 4
 EPOCHS = 20
 LEARNING_RATE = 1e-3
-NUM_FOLDS = 3
+NUM_FOLDS = 5
 
 class IrisDataset(Dataset):
     def __init__(self, img_paths, labels, transform=None):
@@ -46,11 +48,7 @@ def get_data():
     classes = sorted([d for d in os.listdir(PROCESSED_DIR) if os.path.isdir(os.path.join(PROCESSED_DIR, d))])
     
     label_idx = 0
-    for cls_name in classes:
-        if cls_name.lower() == 'atta':
-            print(f"Skipping {cls_name} as requested.")
-            continue
-            
+    for cls_name in classes:    
         class_names.append(cls_name)
         cls_dir = os.path.join(PROCESSED_DIR, cls_name)
         images = glob.glob(os.path.join(cls_dir, "*.[jJ][pP][gG]")) + glob.glob(os.path.join(cls_dir, "*.[pP][nN][gG]"))
@@ -67,11 +65,15 @@ def build_model(num_classes):
     # Load EfficientNet-B0
     model = models.efficientnet_b0(weights=EfficientNet_B0_Weights.DEFAULT)
     
+    # Membekukan tulang punggung (backbone) agar tidak overfit 100% pada dataset kecil
+    for param in model.features.parameters():
+        param.requires_grad = False
+    
     # Modify classifier head with BatchNorm
     num_features = model.classifier[1].in_features
     model.classifier = nn.Sequential(
         nn.BatchNorm1d(num_features),
-        nn.Dropout(p=0.2, inplace=True),
+        nn.Dropout(p=0.4, inplace=True),  # Increased dropout to prevent 100% accuracy anomaly
         nn.Linear(num_features, num_classes)
     )
     return model
@@ -105,9 +107,6 @@ def train_model():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
-    # Make models dir
-    os.makedirs("models", exist_ok=True)
-    
     for fold, (train_idx, val_idx) in enumerate(skf.split(img_paths, labels)):
         print(f"\n--- Fold {fold + 1}/{NUM_FOLDS} ---")
         
@@ -115,15 +114,24 @@ def train_model():
         train_sampler = SubsetRandomSampler(train_idx)
         val_sampler = SubsetRandomSampler(val_idx)
         
-        train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=train_sampler)
-        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, sampler=val_sampler)
+        # num_workers dan pin_memory ditambahkan untuk mempercepat loading data
+        train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=train_sampler, num_workers=2, pin_memory=True)
+        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, sampler=val_sampler, num_workers=2, pin_memory=True)
         
         # Model setup
         model = build_model(num_classes).to(device)
-        criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
         
-        best_acc = 0.0
+        # Tambahkan Label Smoothing (0.1) untuk mencegah model terlalu "overconfident" / hafal 100%
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+        
+        # Add weight_decay to penalize large weights and reduce overfitting
+        # Kita HANYA melatih classifier head, karena backbone sudah dibekukan
+        optimizer = optim.Adam(model.classifier.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+        # Add CosineAnnealingLR to smoothly decrease the learning rate
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
+        
+        # Inisialisasi model rata-rata (Stochastic Weight Averaging)
+        swa_model = AveragedModel(model)
         
         for epoch in range(EPOCHS):
             # Train
@@ -171,12 +179,33 @@ def train_model():
             
             print(f"Epoch {epoch+1:02d} | Train Loss: {train_loss:.4f} Acc: {train_acc:.2f}% | Val Loss: {val_loss:.4f} Acc: {val_acc:.2f}%")
             
-            # Save best model
-            if val_acc > best_acc:
-                best_acc = val_acc
-                torch.save(model.state_dict(), f"models/efficientnet_fold{fold+1}_best.pth")
-                
-        print(f"Fold {fold+1} Best Validation Accuracy: {best_acc:.2f}%")
+            scheduler.step()
+            
+            # Selalu update model rata-rata di setiap epoch
+            swa_model.update_parameters(model)
+            
+        # Update BatchNorm stats untuk SWA model setelah semua epoch selesai
+        torch.optim.swa_utils.update_bn(train_loader, swa_model, device=device)
+        
+        # Validasi akhir menggunakan SWA Model
+        swa_model.eval()
+        correct = 0
+        total = 0
+        with torch.no_grad():
+            for inputs, targets in val_loader:
+                inputs, targets = inputs.to(device), targets.to(device)
+                outputs = swa_model(inputs)
+                _, predicted = outputs.max(1)
+                total += targets.size(0)
+                correct += predicted.eq(targets).sum().item()
+        
+        swa_acc = 100. * correct / total
+        print(f"Fold {fold+1} SWA (Rata-rata Epoch) Validation Accuracy: {swa_acc:.2f}%")
+        
+        # Simpan SWA model (menggunakan .module agar formatnya persis sama dengan model biasa untuk di infer.py)
+        models_dir = os.path.join(BASE_DIR, "models")
+        os.makedirs(models_dir, exist_ok=True)
+        torch.save(swa_model.module.state_dict(), os.path.join(models_dir, f"efficientnet_fold{fold+1}_best.pth"))
 
 if __name__ == "__main__":
     train_model()
