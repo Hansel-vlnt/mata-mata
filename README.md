@@ -13,6 +13,11 @@ mata mata/
 │
 ├── models/              # Saved model weights (.pth) after training
 │
+├── integrasi/           # Folder for standalone GUI application and inference
+│   ├── models/          # Contains model weights and face_landmarker.task
+│   ├── app.py           # Main GUI application script
+│   └── requirements.txt # Requirements specifically for the integration package
+│
 ├── src/
 │   ├── pre_process.py   # Script to detect pupils, crop irises, and resize
 │   └── train.py         # Script to train the EfficientNet-B0 model using K-Fold CV
@@ -64,3 +69,20 @@ python src/train.py
 - **Cross-Validation**: Because biometric datasets can sometimes be small, the script uses **3-Fold Stratified Cross-Validation**. This ensures every image gets a chance to be in the validation set while keeping class distributions balanced.
 - **Data Augmentation**: We apply moderate augmentations (Random Horizontal Flip, Random 10° Rotation, and slight Color Jitter) to make the model robust without distorting the critical iris patterns.
 - **Checkpoints**: The best performing weights for each fold are automatically saved into the `models/` directory (e.g., `efficientnet_fold1_best.pth`).
+
+## 4. Inference and GUI Application
+
+This project also includes a standalone GUI application for real-time inference using your laptop's camera or via image upload. This is located in the `integrasi/` folder.
+
+To run the GUI app, make sure you have all the dependencies installed (including `mediapipe` for the modern Tasks API):
+
+```bash
+pip install -r integrasi/requirements.txt
+python integrasi/app.py
+```
+
+### Features of the GUI App:
+- **MediaPipe Tasks API**: Automatically detects the face and extracts the right eye using the modern `face_landmarker.task` model.
+- **Pupil Verification**: Runs a secondary HoughCircles check to ensure a pupil is actually visible before classifying.
+- **Asynchronous Inference**: Model loading and camera inference run on background threads to keep the UI responsive.
+- **Portability**: The `integrasi` folder is designed to be zipped and shared as a standalone tool.

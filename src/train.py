@@ -16,7 +16,7 @@ from sklearn.model_selection import StratifiedKFold
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROCESSED_DIR = os.path.join(BASE_DIR, "data", "processed")
 BATCH_SIZE = 4
-EPOCHS = 20
+EPOCHS = 30
 LEARNING_RATE = 1e-3
 NUM_FOLDS = 5
 

@@ -17,8 +17,7 @@ def get_class_names():
         print("Folder data/processed belum ada. Jalankan pre_process.py terlebih dahulu.")
         sys.exit(1)
     classes = sorted([d for d in os.listdir(PROCESSED_DIR) if os.path.isdir(os.path.join(PROCESSED_DIR, d))])
-    class_names = [c for c in classes if c.lower() != 'atta']
-    return class_names
+    return classes
 
 def predict(image_path, model_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -30,7 +29,7 @@ def predict(image_path, model_path):
     # 1. Load Model
     print("Memuat model...")
     model = build_model(num_classes)
-    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.to(device)
     model.eval()
     
