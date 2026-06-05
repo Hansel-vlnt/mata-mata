@@ -2,6 +2,7 @@ torch
 torchvision
 opencv-python
 matplotlib
+seaborn
 scikit-learn
 Pillow
 numpy
