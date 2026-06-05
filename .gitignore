@@ -8,7 +8,7 @@ data/
 db/
 
 # Models
-models/
+
 
 # Python caches
 __pycache__/
@@ -18,3 +18,4 @@ __pycache__/
 # Environment variables
 .env
 .env.local
+

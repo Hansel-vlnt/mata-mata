@@ -1,88 +1,117 @@
-# Iris Classification Project
+# Iris Biometric Recognition System
 
-This project implements a robust computer vision pipeline for Iris Recognition/Classification. The system processes raw eye images, isolates the iris using computer vision techniques, and trains a deep learning model (EfficientNet-B0) to classify the identities of the individuals.
+Proyek ini adalah sistem Pengenalan Biometrik Iris Mata (Iris Recognition) berbasis Deep Learning dengan arsitektur mutakhir Metric Learning (ArcFace & Cosine Similarity).
 
-## Project Structure
+Proyek ini dirancang agar tahan terhadap serangan foto orang asing (Unknown Rejection), karena model dilatih untuk mengukur "jarak kemiripan" antar mata, bukan sekadar tebakan klasifikasi biasa.
 
+---
+
+## Fitur Utama
+
+1. Ekstraksi Mata Otomatis: Menggunakan MediaPipe Face Mesh untuk melacak wajah dan memotong (crop) area mata kanan secara langsung dari kamera.
+2. Validasi Pupil: Menggunakan algoritma Hough Circles untuk memastikan bahwa yang terdeteksi benar-benar mata (memiliki pupil), bukan sekadar kulit.
+3. Metric Learning (ArcFace): Model dilatih menggunakan Additive Angular Margin Loss untuk menghasilkan vektor 512-dimensi (Embedding).
+4. Cosine Similarity Thresholding: Wajah yang tidak terdaftar di database tidak akan salah ditebak, melainkan akan ditolak sebagai "Unknown" (Orang Asing) jika skor kemiripannya di bawah 60%.
+
+---
+
+## Panduan Untuk Penguji / Dosen
+
+Catatan Penting Terkait Privasi Data:
+Dataset gambar mata (foto iris mentah) milik mahasiswa tidak disertakan di dalam proyek ini demi menjaga privasi data biometrik pribadi. Namun, sistem ini sudah dilengkapi dengan Model terlatih (.pth) dan Kunci Jawaban (anchors.pt) milik mahasiswa. Penguji tetap dapat mengetes sistem ini 100% menggunakan kamera secara langsung!
+
+### 1. Cara Mengetes Aplikasi 
+
+
+Langkah-langkah Uji Coba:
+
+1. Pastikan Anda berada di direktori proyek ini.
+2. Aktifkan Virtual Environment.
+3. Jalankan perintah berikut untuk membuka aplikasi kamera:
+   ```bash
+   python integrasi/app.py
+   ```
+4. Arahkan mata kanan Anda ke kamera. Aplikasi akan mendeteksi area mata dan menampilkannya sebagai Unknown.
+
+---
+
+### 2. Cara Mendaftarkan Diri Anda ke Dalam Sistem 
+
+Langkah 1: Siapkan Foto Mata Anda
+
+1. Ambil 3-5 foto mata kanan Anda yang jelas, lalu crop persegi fokus ke area mata.
+2. Buat folder baru dengan nama Anda di dalam folder `data/processed/`. (Contoh: `data/processed/Dosen Penguji/`).
+3. Masukkan foto-foto mata Anda ke dalam folder tersebut.
+
+Langkah 2: Daftarkan Wajah Anda (Update Anchor)
+Jalankan script berikut untuk membuat "kunci jawaban" (vektor acuan) wajah Anda:
+
+```bash
+python src/create_embeddings.py
 ```
-mata mata/
-│
-├── data/
-│   ├── raw/             # Place your original, uncropped eye images here
-│   └── processed/       # Preprocessed and cropped iris images go here (auto-generated)
-│
-├── models/              # Saved model weights (.pth) after training
-│
-├── integrasi/           # Folder for standalone GUI application and inference
-│   ├── models/          # Contains model weights and face_landmarker.task
-│   ├── app.py           # Main GUI application script
-│   └── requirements.txt # Requirements specifically for the integration package
-│
-├── src/
-│   ├── pre_process.py   # Script to detect pupils, crop irises, and resize
-│   └── train.py         # Script to train the EfficientNet-B0 model using K-Fold CV
-│
-└── README.md
+
+Script ini akan menghasilkan file `anchors.pt` yang baru di dalam folder integrasi.
+
+Langkah 3: Tes Aplikasi Kembali
+
+```bash
+python integrasi/app.py
 ```
 
-## 1. How to Get & Organize Data
+Arahkan mata Anda ke kamera, sistem sekarang akan mengenali Anda dengan persentase kemiripan (Cosine Similarity) yang tinggi!
 
-To use this project, you need to collect images of eyes. The dataset should be organized into folders corresponding to each person's name inside the `data/raw/` directory.
+---
 
-Example structure:
-```text
-data/raw/
-├── Anang/
-│   ├── eye_image_1.jpg
-│   └── eye_image_2.jpg
-├── Fikri/
-│   └── eye_image_1.jpg
-└── ...
-```
-*Note: Make sure each class has enough images to allow for effective Cross-Validation (preferably > 3 images per person).*
+### 3. Cara Melatih Ulang Model 
 
-## 2. Preprocessing
+Jika Anda memiliki dataset mentah (raw images) yang lengkap dan ingin melatih ulang seluruh model ArcFace dari nol, ikuti langkah-langkah berikut:
 
-Before training, the raw images must be processed to focus strictly on the iris features. Run the preprocessing script:
+Langkah 1: Pra-pemrosesan Data (Preprocessing)
+Pastikan dataset gambar mata asli berada di dalam folder `data/raw/NamaOrang/`. Lalu jalankan perintah ini untuk memotong (crop) iris secara otomatis dan menyimpannya ke `data/processed/`:
 
 ```bash
 python src/pre_process.py
 ```
 
-### What does the preprocessing script do?
-1. **Grayscale & Blurring**: Converts the image to grayscale and applies a median blur to reduce noise.
-2. **Pupil Detection**: Uses the `cv2.HoughCircles` algorithm on a scaled-down version of the image to robustly detect the pupil (the darkest, circular region near the center of the eye).
-3. **Iris Cropping**: Calculates the approximate boundary of the iris (which is generally ~3.5x the radius of the pupil) and tightly crops a bounding box around it. If detection fails, it safely falls back to a centralized crop.
-4. **Resizing**: Resizes the cropped iris to `224x224` pixels to match the input requirements of the EfficientNet-B0 model.
-5. **Output**: Saves the formatted images in `data/processed/` following the same folder structure as the raw data.
-
-## 3. Model Training
-
-Once the data is preprocessed, you can start the training process:
+Langkah 2: Mulai Proses Training
+Jalankan script training. Model menggunakan EfficientNet-B0 dengan metode 5-Fold Stratified Cross-Validation.
 
 ```bash
 python src/train.py
 ```
 
-### Training Pipeline Details:
-- **Architecture**: The model is built on top of **EfficientNet-B0** (pretrained on ImageNet). The classifier head has been modified to include `BatchNorm1d` and `Dropout` to stabilize training and prevent overfitting.
-- **Cross-Validation**: Because biometric datasets can sometimes be small, the script uses **3-Fold Stratified Cross-Validation**. This ensures every image gets a chance to be in the validation set while keeping class distributions balanced.
-- **Data Augmentation**: We apply moderate augmentations (Random Horizontal Flip, Random 10° Rotation, and slight Color Jitter) to make the model robust without distorting the critical iris patterns.
-- **Checkpoints**: The best performing weights for each fold are automatically saved into the `models/` directory (e.g., `efficientnet_fold1_best.pth`).
+Catatan: Hasil evaluasi seperti grafik loss, akurasi, dan confusion matrix akan tersimpan otomatis di dalam folder `result_2/`. Model bobot terbaik (.pth) akan tersimpan di dalam folder `models/`.
 
-## 4. Inference and GUI Application
+Langkah 3: Salin Model Terbaru ke Folder Integrasi
+Setelah training selesai, Anda wajib menyalin file model terbaik (contoh: `efficientnet_fold4_best.pth`) dari folder `models/` ke dalam folder `integrasi/models/` dan memastikan `app.py` memuat file tersebut. Jangan lupa untuk menjalankan ulang `python src/create_embeddings.py` setelahnya!
 
-This project also includes a standalone GUI application for real-time inference using your laptop's camera or via image upload. This is located in the `integrasi/` folder.
+---
 
-To run the GUI app, make sure you have all the dependencies installed (including `mediapipe` for the modern Tasks API):
+## Struktur Direktori
 
-```bash
-pip install -r integrasi/requirements.txt
-python integrasi/app.py
+```text
+mata mata/
+├── data/
+│   ├── raw/             # Folder asal gambar mata (Tidak diunggah)
+│   └── processed/       # Folder hasil crop iris mata (Gunakan folder ini untuk mendaftar)
+│
+├── models/              # Tempat penyimpanan model (.pth) hasil K-Fold Training
+├── result_2/            # Tempat keluaran grafik akurasi, loss, dan confusion matrix
+│
+├── integrasi/           # Folder Aplikasi Utama (GUI)
+│   ├── models/          # Berisi model utama, anchors.pt (database vektor), & mediapipe task
+│   └── app.py           # Script Utama Aplikasi Desktop (Kamera)
+│
+└── src/
+    ├── pre_process.py   # Script pemotong & pendeteksi gambar mentah
+    ├── train.py         # Script Training Model dengan ArcFace
+    └── create_embeddings.py # Script Pendaftaran Wajah (Ekstraksi Vektor Acuan)
 ```
 
-### Features of the GUI App:
-- **MediaPipe Tasks API**: Automatically detects the face and extracts the right eye using the modern `face_landmarker.task` model.
-- **Pupil Verification**: Runs a secondary HoughCircles check to ensure a pupil is actually visible before classifying.
-- **Asynchronous Inference**: Model loading and camera inference run on background threads to keep the UI responsive.
-- **Portability**: The `integrasi` folder is designed to be zipped and shared as a standalone tool.
+## Kebutuhan Instalasi Tambahan
+
+```bash
+pip install torch torchvision torchaudio
+pip install opencv-python mediapipe pillow numpy
+pip install scikit-learn matplotlib seaborn
+```
