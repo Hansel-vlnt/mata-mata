@@ -11,10 +11,12 @@ from torchvision.models import EfficientNet_B0_Weights
 from PIL import Image, ImageTk
 import os
 import sys
+import math
+import torch.nn.functional as F
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "models", "efficientnet_fold3_best.pth")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "efficientnet_fold4_best.pth")
 NAMES_PATH = os.path.join(BASE_DIR, "class_names.txt")
 
 
@@ -41,19 +43,52 @@ RIGHT_EYE_LANDMARKS = [
 #  MODEL
 
 
+class ArcFace(nn.Module):
+    def __init__(self, in_features, out_features, s=30.0, m=0.50):
+        super(ArcFace, self).__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.s = s
+        self.m = m
+        self.weight = nn.Parameter(torch.FloatTensor(out_features, in_features))
+
+    def forward(self, input, label=None):
+        cosine = F.linear(F.normalize(input), F.normalize(self.weight))
+        if label is None:
+            return cosine * self.s
+        sine = torch.sqrt(1.0 - torch.pow(cosine, 2))
+        phi = cosine * math.cos(self.m) - sine * math.sin(self.m)
+        phi = torch.where(cosine > math.cos(math.pi - self.m), phi, cosine - self.m * math.pi)
+        one_hot = torch.zeros(cosine.size(), device=input.device)
+        one_hot.scatter_(1, label.view(-1, 1).long(), 1)
+        output = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+        output *= self.s
+        return output
+
+class IrisMetricModel(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.backbone = models.efficientnet_b0(weights=EfficientNet_B0_Weights.DEFAULT)
+        for param in self.backbone.features.parameters():
+            param.requires_grad = False
+        num_features = self.backbone.classifier[1].in_features
+        self.backbone.classifier = nn.Sequential(
+            nn.BatchNorm1d(num_features),
+            nn.Linear(num_features, 512),
+            nn.BatchNorm1d(512)
+        )
+        self.arcface = ArcFace(512, num_classes)
+
+    def forward(self, x, labels=None):
+        embeddings = self.backbone(x)
+        return self.arcface(embeddings, labels)
+        
+    def get_embedding(self, x):
+        return F.normalize(self.backbone(x))
+
 def build_model(num_classes: int) -> nn.Module:
-    """Bangun arsitektur EfficientNet-B0 yang sama dengan saat training."""
-    model = models.efficientnet_b0(weights=EfficientNet_B0_Weights.DEFAULT)
-    # Bekukan backbone
-    for param in model.features.parameters():
-        param.requires_grad = False
-    num_features = model.classifier[1].in_features
-    model.classifier = nn.Sequential(
-        nn.BatchNorm1d(num_features),
-        nn.Dropout(p=0.4, inplace=False),  # inplace=False aman untuk inferensi
-        nn.Linear(num_features, num_classes),
-    )
-    return model
+    """Bangun arsitektur IrisMetricModel untuk Cosine Similarity."""
+    return IrisMetricModel(num_classes)
 
 
 def load_class_names() -> list:
@@ -174,6 +209,7 @@ class IrisApp:
         self.camera_running = False
         self.cap: cv2.VideoCapture | None = None
         self.model: nn.Module | None = None
+        self.anchors: dict | None = None
         self.class_names: list = []
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -420,6 +456,14 @@ class IrisApp:
             mdl.to(self.device)
             mdl.eval()
             self.model = mdl
+            
+            # Load Reference Embeddings (Anchors)
+            anchors_path = os.path.join(BASE_DIR, "models", "anchors.pt")
+            if os.path.exists(anchors_path):
+                self.anchors = torch.load(anchors_path, map_location=self.device)
+            else:
+                self.anchors = None
+                
             msg = (
                 f"✅  Model siap  |  {len(self.class_names)} kelas: "
                 f"{', '.join(self.class_names)}  |  Device: {self.device}"
@@ -476,10 +520,36 @@ class IrisApp:
         rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
         tensor = VAL_TRANSFORM(Image.fromarray(rgb)).unsqueeze(0).to(self.device)
         with torch.no_grad():
-            logits = self.model(tensor)
-            probs = torch.nn.functional.softmax(logits, dim=1)[0]
-            conf, idx = torch.max(probs, 0)
-        return self.class_names[idx.item()], conf.item(), probs.cpu().numpy()
+            # Jika ada anchors, gunakan Cosine Similarity dengan embeddings
+            if self.anchors is not None:
+                query_emb = self.model.get_embedding(tensor) # (1, 512)
+                best_score = -1.0
+                best_name = "Unknown"
+                
+                for name, anchor_emb in self.anchors.items():
+                    # Hitung kemiripan cosine
+                    score = F.cosine_similarity(query_emb, anchor_emb.unsqueeze(0)).item()
+                    if score > best_score:
+                        best_score = score
+                        best_name = name
+                
+                # Threshold
+                THRESHOLD = 0.60
+                if best_score < THRESHOLD:
+                    best_name = "Unknown"
+                    
+                # Pseudo-probs for UI (just to show the max score)
+                probs = np.zeros(len(self.class_names))
+                if best_name in self.class_names:
+                    probs[self.class_names.index(best_name)] = best_score
+                    
+                return best_name, best_score, probs
+            else:
+                # Fallback: gunakan klasifikasi biasa (jika anchors belum dibuat)
+                logits = self.model(tensor)
+                probs = torch.nn.functional.softmax(logits, dim=1)[0]
+                conf, idx = torch.max(probs, 0)
+                return self.class_names[idx.item()], conf.item(), probs.cpu().numpy()
 
     #  UI UPDATE (harus dipanggil dari main thread via root.after)
 

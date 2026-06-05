@@ -9,8 +9,12 @@ from torchvision import transforms, models
 from torchvision.models import EfficientNet_B0_Weights
 from PIL import Image
 import numpy as np
+import math
 from sklearn.model_selection import StratifiedKFold
-
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import confusion_matrix
+import torch.nn.functional as F
 
 # Configuration
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,22 +65,64 @@ def get_data():
         
     return np.array(img_paths), np.array(labels), class_names
 
+class ArcFace(nn.Module):
+    def __init__(self, in_features, out_features, s=30.0, m=0.50):
+        super(ArcFace, self).__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.s = s
+        self.m = m
+        self.weight = nn.Parameter(torch.FloatTensor(out_features, in_features))
+        nn.init.xavier_uniform_(self.weight)
+
+    def forward(self, input, label=None):
+        # normalize features
+        cosine = F.linear(F.normalize(input), F.normalize(self.weight))
+        if label is None:
+            return cosine * self.s
+            
+        sine = torch.sqrt(1.0 - torch.pow(cosine, 2))
+        phi = cosine * math.cos(self.m) - sine * math.sin(self.m)
+        
+        # Condition to avoid numerical issues
+        phi = torch.where(cosine > math.cos(math.pi - self.m), phi, cosine - self.m * math.pi)
+        
+        one_hot = torch.zeros(cosine.size(), device=input.device)
+        one_hot.scatter_(1, label.view(-1, 1).long(), 1)
+        
+        output = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+        output *= self.s
+        return output
+
+class IrisMetricModel(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        # Load EfficientNet-B0
+        self.backbone = models.efficientnet_b0(weights=EfficientNet_B0_Weights.DEFAULT)
+        
+        # Freeze backbone agar tidak overfit
+        for param in self.backbone.features.parameters():
+            param.requires_grad = False
+            
+        num_features = self.backbone.classifier[1].in_features
+        
+        # Classifier diubah menjadi proyektor 512-dimensi
+        self.backbone.classifier = nn.Sequential(
+            nn.BatchNorm1d(num_features),
+            nn.Linear(num_features, 512),
+            nn.BatchNorm1d(512)
+        )
+        self.arcface = ArcFace(512, num_classes)
+
+    def forward(self, x, labels=None):
+        embeddings = self.backbone(x)
+        return self.arcface(embeddings, labels)
+        
+    def get_embedding(self, x):
+        return F.normalize(self.backbone(x))
+
 def build_model(num_classes):
-    # Load EfficientNet-B0
-    model = models.efficientnet_b0(weights=EfficientNet_B0_Weights.DEFAULT)
-    
-    # Membekukan tulang punggung (backbone) agar tidak overfit 100% pada dataset kecil
-    for param in model.features.parameters():
-        param.requires_grad = False
-    
-    # Modify classifier head with BatchNorm
-    num_features = model.classifier[1].in_features
-    model.classifier = nn.Sequential(
-        nn.BatchNorm1d(num_features),
-        nn.Dropout(p=0.4, inplace=True),  # Increased dropout to prevent 100% accuracy anomaly
-        nn.Linear(num_features, num_classes)
-    )
-    return model
+    return IrisMetricModel(num_classes)
 
 def train_model():
     # Load data paths
@@ -107,6 +153,15 @@ def train_model():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
+    results_dir = os.path.join(BASE_DIR, "result_2")
+    os.makedirs(results_dir, exist_ok=True)
+    
+    all_folds_train_losses = []
+    all_folds_train_accs = []
+    all_folds_val_losses = []
+    all_folds_val_accs = []
+    all_folds_swa_accs = []
+    
     for fold, (train_idx, val_idx) in enumerate(skf.split(img_paths, labels)):
         print(f"\n--- Fold {fold + 1}/{NUM_FOLDS} ---")
         
@@ -121,17 +176,24 @@ def train_model():
         # Model setup
         model = build_model(num_classes).to(device)
         
-        # Tambahkan Label Smoothing (0.1) untuk mencegah model terlalu "overconfident" / hafal 100%
+        # Tambahkan Label Smoothing (0.1) untuk mencegah model terlalu "overconfident"
         criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
         
         # Add weight_decay to penalize large weights and reduce overfitting
-        # Kita HANYA melatih classifier head, karena backbone sudah dibekukan
-        optimizer = optim.Adam(model.classifier.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+        # Kita melatih proyektor embedding dan weight ArcFace
+        optimizer = optim.Adam([
+            {'params': model.backbone.classifier.parameters()},
+            {'params': model.arcface.parameters()}
+        ], lr=LEARNING_RATE, weight_decay=1e-4)
         # Add CosineAnnealingLR to smoothly decrease the learning rate
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
         
         # Inisialisasi model rata-rata (Stochastic Weight Averaging)
         swa_model = AveragedModel(model)
+        
+        # Tracking metrics
+        fold_train_losses, fold_train_accs = [], []
+        fold_val_losses, fold_val_accs = [], []
         
         for epoch in range(EPOCHS):
             # Train
@@ -144,7 +206,7 @@ def train_model():
                 inputs, targets = inputs.to(device), targets.to(device)
                 
                 optimizer.zero_grad()
-                outputs = model(inputs)
+                outputs = model(inputs, targets) # Teruskan target ke ArcFace
                 loss = criterion(outputs, targets)
                 loss.backward()
                 optimizer.step()
@@ -177,6 +239,11 @@ def train_model():
             val_loss = val_loss / len(val_idx)
             val_acc = 100. * correct / total
             
+            fold_train_losses.append(train_loss)
+            fold_train_accs.append(train_acc)
+            fold_val_losses.append(val_loss)
+            fold_val_accs.append(val_acc)
+            
             print(f"Epoch {epoch+1:02d} | Train Loss: {train_loss:.4f} Acc: {train_acc:.2f}% | Val Loss: {val_loss:.4f} Acc: {val_acc:.2f}%")
             
             scheduler.step()
@@ -184,6 +251,7 @@ def train_model():
             # Selalu update model rata-rata di setiap epoch
             swa_model.update_parameters(model)
             
+
         # Update BatchNorm stats untuk SWA model setelah semua epoch selesai
         torch.optim.swa_utils.update_bn(train_loader, swa_model, device=device)
         
@@ -191,6 +259,9 @@ def train_model():
         swa_model.eval()
         correct = 0
         total = 0
+        all_targets = []
+        all_preds = []
+        
         with torch.no_grad():
             for inputs, targets in val_loader:
                 inputs, targets = inputs.to(device), targets.to(device)
@@ -198,14 +269,93 @@ def train_model():
                 _, predicted = outputs.max(1)
                 total += targets.size(0)
                 correct += predicted.eq(targets).sum().item()
+                
+                all_targets.extend(targets.cpu().numpy())
+                all_preds.extend(predicted.cpu().numpy())
         
         swa_acc = 100. * correct / total
         print(f"Fold {fold+1} SWA (Rata-rata Epoch) Validation Accuracy: {swa_acc:.2f}%")
+        
+        # --- PLOT LEARNING CURVE ---
+        plt.figure(figsize=(12, 5))
+        plt.subplot(1, 2, 1)
+        plt.plot(range(1, EPOCHS+1), fold_train_losses, label='Train Loss', marker='o')
+        plt.plot(range(1, EPOCHS+1), fold_val_losses, label='Val Loss', marker='s')
+        plt.title(f'Loss Curve - Fold {fold+1} (SWA Acc: {swa_acc:.2f}%)')
+        plt.xlabel('Epochs')
+        plt.ylabel('Loss')
+        plt.grid(True)
+        plt.legend()
+        
+        plt.subplot(1, 2, 2)
+        plt.plot(range(1, EPOCHS+1), fold_train_accs, label='Train Acc', marker='o')
+        plt.plot(range(1, EPOCHS+1), fold_val_accs, label='Val Acc', marker='s')
+        plt.title(f'Accuracy Curve - Fold {fold+1} (SWA Acc: {swa_acc:.2f}%)')
+        plt.xlabel('Epochs')
+        plt.ylabel('Accuracy (%)')
+        plt.grid(True)
+        plt.legend()
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(results_dir, f'fold_{fold+1}_learning_curve.png'))
+        plt.close()
+        
+        # --- PLOT CONFUSION MATRIX ---
+        cm = confusion_matrix(all_targets, all_preds)
+        plt.figure(figsize=(10, 8))
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=class_names, yticklabels=class_names)
+        plt.title(f'Confusion Matrix - Fold {fold+1} (SWA Acc: {swa_acc:.2f}%)')
+        plt.xlabel('Predicted Label')
+        plt.ylabel('True Label')
+        plt.tight_layout()
+        plt.savefig(os.path.join(results_dir, f'fold_{fold+1}_confusion_matrix.png'))
+        plt.close()
         
         # Simpan SWA model (menggunakan .module agar formatnya persis sama dengan model biasa untuk di infer.py)
         models_dir = os.path.join(BASE_DIR, "models")
         os.makedirs(models_dir, exist_ok=True)
         torch.save(swa_model.module.state_dict(), os.path.join(models_dir, f"efficientnet_fold{fold+1}_best.pth"))
+        
+        # Simpan metric fold ini untuk dirata-ratakan nanti
+        all_folds_train_losses.append(fold_train_losses)
+        all_folds_train_accs.append(fold_train_accs)
+        all_folds_val_losses.append(fold_val_losses)
+        all_folds_val_accs.append(fold_val_accs)
+        all_folds_swa_accs.append(swa_acc)
+
+    # === PLOT AVERAGE K-FOLD LEARNING CURVE ===
+    avg_train_losses = np.mean(all_folds_train_losses, axis=0)
+    avg_train_accs = np.mean(all_folds_train_accs, axis=0)
+    avg_val_losses = np.mean(all_folds_val_losses, axis=0)
+    avg_val_accs = np.mean(all_folds_val_accs, axis=0)
+    
+    plt.figure(figsize=(12, 5))
+    plt.subplot(1, 2, 1)
+    plt.plot(range(1, EPOCHS+1), avg_train_losses, label='Avg Train Loss', marker='o', color='blue')
+    plt.plot(range(1, EPOCHS+1), avg_val_losses, label='Avg Val Loss', marker='s', color='orange')
+    plt.title('Average Loss Across All Folds')
+    plt.xlabel('Epochs')
+    plt.ylabel('Loss')
+    plt.grid(True)
+    plt.legend()
+    
+    plt.subplot(1, 2, 2)
+    plt.plot(range(1, EPOCHS+1), avg_train_accs, label='Avg Train Acc', marker='o', color='blue')
+    plt.plot(range(1, EPOCHS+1), avg_val_accs, label='Avg Val Acc', marker='s', color='orange')
+    plt.title('Average Accuracy Across All Folds')
+    plt.xlabel('Epochs')
+    plt.ylabel('Accuracy (%)')
+    plt.grid(True)
+    plt.legend()
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, 'average_learning_curve.png'))
+    plt.close()
+    
+    overall_swa_acc = np.mean(all_folds_swa_accs)
+    print(f"\n{'='*50}")
+    print(f"OVERALL SWA VALIDATION ACCURACY (Avg 5 Folds): {overall_swa_acc:.2f}%")
+    print(f"{'='*50}")
 
 if __name__ == "__main__":
     train_model()
